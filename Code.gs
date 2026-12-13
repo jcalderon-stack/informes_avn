@@ -364,3 +364,250 @@ function jsonResponse(obj) {
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
 }
+
+/* =====================================================================
+ * ENVÍO AUTOMÁTICO DEL INFORME GENERAL (días 15 y 30 de cada mes)
+ * Lee los relevamientos desde Firestore (REST), arma el informe y lo envía
+ * por mail (cuerpo HTML + PDF adjunto) a Daniela, con copia a Joseph.
+ *  - Día 15: del 1° al 15 (incluye el 31 del mes anterior, si existió).
+ *  - Día 30 (o último día si el mes es más corto): del 16 al 30.
+ * Instalación: ejecutar UNA vez la función installInformeTriggers().
+ * Prueba manual: ejecutar sendInformeGeneralNow().
+ * ===================================================================== */
+var INFORME_TO = "dberrueta@pncit.com.ar";
+var INFORME_CC = "jcaldeon@supportqss.com";
+var FIREBASE_PROJECT_ID = "appanv-35c48";
+var APP_URL = "https://anv.supportqss.com/";
+var TZ = "America/Argentina/Buenos_Aires";
+var SERVICE_TARGET = 12;
+
+var FERIADOS_AR = {
+    "2025-01-01":"Año Nuevo", "2025-03-03":"Carnaval", "2025-03-04":"Carnaval", "2025-03-24":"Día de la Memoria",
+    "2025-04-02":"Día del Veterano de Malvinas", "2025-04-17":"Jueves Santo (no laborable)", "2025-04-18":"Viernes Santo",
+    "2025-05-01":"Día del Trabajo", "2025-05-02":"Día no laborable turístico", "2025-05-25":"Revolución de Mayo",
+    "2025-06-16":"Paso a la Inmortalidad de Güemes", "2025-06-20":"Día de la Bandera (Belgrano)", "2025-07-09":"Día de la Independencia",
+    "2025-08-15":"Día no laborable turístico", "2025-08-17":"Paso a la Inmortalidad de San Martín", "2025-10-10":"Día de la Diversidad Cultural (trasladado)",
+    "2025-11-21":"Día no laborable turístico", "2025-11-24":"Día de la Soberanía Nacional (trasladado)", "2025-12-08":"Inmaculada Concepción", "2025-12-25":"Navidad",
+    "2026-01-01":"Año Nuevo", "2026-02-16":"Carnaval", "2026-02-17":"Carnaval", "2026-03-23":"Día no laborable turístico", "2026-03-24":"Día de la Memoria",
+    "2026-04-02":"Día del Veterano de Malvinas / Jueves Santo", "2026-04-03":"Viernes Santo", "2026-05-01":"Día del Trabajo", "2026-05-25":"Revolución de Mayo",
+    "2026-06-15":"Paso a la Inmortalidad de Güemes (trasladado)", "2026-06-20":"Día de la Bandera (Belgrano)", "2026-07-09":"Día de la Independencia",
+    "2026-07-10":"Día no laborable turístico", "2026-08-17":"Paso a la Inmortalidad de San Martín", "2026-10-12":"Día de la Diversidad Cultural",
+    "2026-11-23":"Día de la Soberanía Nacional (trasladado)", "2026-12-07":"Día no laborable turístico", "2026-12-08":"Inmaculada Concepción", "2026-12-25":"Navidad",
+    "2027-01-01":"Año Nuevo", "2027-02-08":"Carnaval", "2027-02-09":"Carnaval", "2027-03-24":"Día de la Memoria", "2027-03-26":"Viernes Santo",
+    "2027-04-02":"Día del Veterano de Malvinas", "2027-05-25":"Revolución de Mayo", "2027-06-21":"Paso a la Inmortalidad de Güemes (trasladado)",
+    "2027-07-09":"Día de la Independencia", "2027-08-16":"Paso a la Inmortalidad de San Martín (trasladado)", "2027-10-11":"Día de la Diversidad Cultural (trasladado)",
+    "2027-12-08":"Inmaculada Concepción"
+  };
+
+function installInformeTriggers() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === "dailyInformeGeneral") ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger("dailyInformeGeneral").timeBased().everyDays(1).atHour(8).inTimezone(TZ).create();
+  return "Trigger instalado: revisa todos los días a las 8:00 y envía los días 15 y 30.";
+}
+
+function dailyInformeGeneral() {
+  var now = new Date();
+  var d = parseInt(Utilities.formatDate(now, TZ, "d"), 10);
+  var y = parseInt(Utilities.formatDate(now, TZ, "yyyy"), 10);
+  var m = parseInt(Utilities.formatDate(now, TZ, "M"), 10);
+  var lastDay = new Date(y, m, 0).getDate();
+  var sendDay30 = Math.min(30, lastDay);
+  var todayStr = Utilities.formatDate(now, TZ, "yyyy-MM-dd");
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty("lastInformeSent") === todayStr) return;
+
+  var from, to;
+  if (d === 15) {
+    from = ymd(y, m, 1);
+    var prevLast = new Date(y, m - 1, 0);
+    if (prevLast.getDate() === 31) from = ymd(prevLast.getFullYear(), prevLast.getMonth() + 1, 31);
+    to = ymd(y, m, 15);
+  } else if (d === sendDay30) {
+    from = ymd(y, m, 16);
+    to = ymd(y, m, d);
+  } else {
+    return;
+  }
+  sendInformeGeneral(from, to);
+  props.setProperty("lastInformeSent", todayStr);
+}
+
+function sendInformeGeneralNow() {
+  // Prueba manual: informe del mes en curso hasta hoy.
+  var now = new Date();
+  var y = parseInt(Utilities.formatDate(now, TZ, "yyyy"), 10);
+  var m = parseInt(Utilities.formatDate(now, TZ, "M"), 10);
+  sendInformeGeneral(ymd(y, m, 1), Utilities.formatDate(now, TZ, "yyyy-MM-dd"));
+}
+
+function ymd(y, m, d) { return y + "-" + (m < 10 ? "0" : "") + m + "-" + (d < 10 ? "0" : "") + d; }
+function dmy(s) { return s ? s.slice(8) + "/" + s.slice(5, 7) + "/" + s.slice(0, 4) : ""; }
+function escH(x) { return String(x == null ? "" : x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+/* ---- Lectura de Firestore (REST, decodifica los valores) ---- */
+function fsValue(v) {
+  if (v.stringValue !== undefined) return v.stringValue;
+  if (v.integerValue !== undefined) return parseInt(v.integerValue, 10);
+  if (v.doubleValue !== undefined) return v.doubleValue;
+  if (v.booleanValue !== undefined) return v.booleanValue;
+  if (v.nullValue !== undefined) return null;
+  if (v.mapValue) return fsFields(v.mapValue.fields || {});
+  if (v.arrayValue) return (v.arrayValue.values || []).map(fsValue);
+  if (v.timestampValue !== undefined) return v.timestampValue;
+  return null;
+}
+function fsFields(f) { var o = {}; Object.keys(f).forEach(function (k) { o[k] = fsValue(f[k]); }); return o; }
+
+function fsFetch(url) {
+  var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error("Firestore " + res.getResponseCode() + ": " + res.getContentText().slice(0, 300));
+  return JSON.parse(res.getContentText());
+}
+
+function fetchAllReports() {
+  var base = "https://firestore.googleapis.com/v1/projects/" + FIREBASE_PROJECT_ID + "/databases/(default)/documents/reports";
+  var fields = ["control", "exterior", "interior", "termico", "electrica", "networking", "mejoras", "responsable", "observaciones"];
+  var mask = fields.map(function (f) { return "mask.fieldPaths=" + f; }).join("&");
+  var out = [], token = "";
+  do {
+    var data = fsFetch(base + "?pageSize=300&" + mask + (token ? "&pageToken=" + encodeURIComponent(token) : ""));
+    (data.documents || []).forEach(function (doc) { out.push(fsFields(doc.fields || {})); });
+    token = data.nextPageToken || "";
+  } while (token);
+  return out;
+}
+
+function fetchAppConfig() {
+  try {
+    var data = fsFetch("https://firestore.googleapis.com/v1/projects/" + FIREBASE_PROJECT_ID + "/databases/(default)/documents/config/app");
+    return fsFields(data.fields || {});
+  } catch (e) { return {}; }
+}
+
+/* ---- Cálculos (espejo de la app) ---- */
+function rackStatus(r) {
+  var worst = "BIEN";
+  ["exterior", "interior", "termico", "electrica"].forEach(function (s) {
+    var items = r[s] && r[s].items;
+    if (items) Object.keys(items).forEach(function (k) {
+      var e = items[k] && items[k].estado;
+      if (e === "MAL") worst = "MAL"; else if (e === "REGULAR" && worst !== "MAL") worst = "REGULAR";
+    });
+  });
+  if (r.networking && r.networking.devices) r.networking.devices.forEach(function (dv) {
+    if (dv.warning === "Sí" && worst !== "MAL") worst = "REGULAR";
+  });
+  return worst;
+}
+function mejorasOf(r) {
+  var items = r.mejoras && r.mejoras.items, list = [];
+  if (items) Object.keys(items).forEach(function (k) {
+    if (items[k] && items[k].checked) {
+      var q = parseInt(items[k].cantidad, 10);
+      list.push(k + (!isNaN(q) && q > 0 && (k === "Colocación de JACK - RJ45" || k === "Cambios de Patch Cord") ? " (" + q + ")" : ""));
+    }
+  });
+  return list;
+}
+function countMap(arr, keyFn) { var m = {}; arr.forEach(function (x) { var k = keyFn(x); m[k] = (m[k] || 0) + 1; }); return m; }
+function mapRows(m) {
+  return Object.keys(m).sort(function (a, b) { return m[b] - m[a]; }).map(function (k) {
+    return "<tr><td style='padding:4px 8px;border-bottom:1px solid #ddd'>" + escH(k) + "</td><td style='padding:4px 8px;border-bottom:1px solid #ddd;text-align:right;font-weight:bold'>" + m[k] + "</td></tr>";
+  }).join("");
+}
+
+function serviceDaysSummary(from, to, reports, cfg) {
+  var custom = cfg.customHolidays || {}, noWork = cfg.noWork || {}, rec = cfg.recoveries || {}, xt = cfg.extraTasks || {};
+  var worked = {}; reports.forEach(function (r) { if (r.control.horasServicio !== "No") worked[r.control.fecha] = 1; });
+  var prog = 0, hol = 0, trab = 0, inconv = [], sinReg = 0;
+  var todayStr = Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd");
+  var cur = new Date(parseInt(from.slice(0, 4), 10), parseInt(from.slice(5, 7), 10) - 1, parseInt(from.slice(8), 10));
+  var end = new Date(parseInt(to.slice(0, 4), 10), parseInt(to.slice(5, 7), 10) - 1, parseInt(to.slice(8), 10));
+  while (cur <= end) {
+    var ds = ymd(cur.getFullYear(), cur.getMonth() + 1, cur.getDate()), wd = cur.getDay();
+    var isHol = !!(FERIADOS_AR[ds] || custom[ds]);
+    var isSvc = (wd === 1 || wd === 3 || wd === 5);
+    if (isHol) { if (isSvc) hol++; }
+    else if (rec[ds]) { trab++; }
+    else if (isSvc) {
+      prog++;
+      if (worked[ds] || xt[ds]) trab++;
+      else if (noWork[ds]) inconv.push(ds);
+      else if (ds < todayStr) sinReg++;
+    }
+    cur.setDate(cur.getDate() + 1);
+  }
+  var recovered = {};
+  Object.keys(rec).forEach(function (k) { if (rec[k] && rec[k].recupera) recovered[rec[k].recupera] = k; });
+  var allRecovered = inconv.length > 0 && inconv.every(function (d) { return recovered[d]; });
+  var nwInRange = Object.keys(noWork).filter(function (d) { return d >= from && d <= to; }).sort();
+  var rcInRange = Object.keys(rec).filter(function (d) { return d >= from && d <= to; }).sort();
+  return { prog: prog, hol: hol, trab: trab, sinReg: sinReg, nwInRange: nwInRange, rcInRange: rcInRange, noWork: noWork, rec: rec, recovered: recovered,
+           allRecovered: nwInRange.length > 0 && nwInRange.every(function (d) { return recovered[d]; }) };
+}
+
+/* ---- Armado y envío ---- */
+function buildInformeHtml(from, to, reports, cfg) {
+  var statuses = reports.map(rackStatus);
+  var st = { BIEN: 0, REGULAR: 0, MAL: 0 }; statuses.forEach(function (s) { st[s]++; });
+  var tecnico = countMap(reports, function (r) { return (r.responsable && r.responsable.nombre) || "Sin técnico asignado"; });
+  var red = countMap(reports, function (r) { return (r.networking && r.networking.fibra) || "Sin red asignada"; });
+  var totalMej = 0, racksMej = {};
+  reports.forEach(function (r) {
+    var l = mejorasOf(r); totalMej += l.length;
+    if (l.length) {
+      var n = r.control.nombreRack || "Rack sin nombre";
+      racksMej[n] = racksMej[n] || [];
+      l.forEach(function (x) { if (racksMej[n].indexOf(x) === -1) racksMej[n].push(x); });
+    }
+  });
+  var sd = serviceDaysSummary(from, to, reports, cfg);
+  var racksUnicos = Object.keys(countMap(reports, function (r) { return r.control.nombreRack || "?"; })).length;
+
+  var box = function (n, l, c) { return "<td style='width:25%;text-align:center;border:1px solid #bbb;padding:10px'><div style='font-size:26px;font-weight:bold;color:" + (c || "#000") + "'>" + n + "</div><div style='font-size:10px;color:#666'>" + l + "</div></td>"; };
+  var h = "<div style='font-family:Arial,Helvetica,sans-serif;color:#111;max-width:760px'>"
+    + "<h2 style='margin:0'>📋 Informe General de Mantenimiento</h2>"
+    + "<div style='color:#666;margin-bottom:12px'>Período: " + dmy(from) + " al " + dmy(to) + " · PNC IT / Support QSS · AVN</div>"
+    + "<p style='text-align:justify'>Durante el período se atendieron <b>" + racksUnicos + "</b> racks de comunicaciones mediante <b>" + reports.length + "</b> relevamientos técnicos, con <b>" + totalMej + "</b> mejoras y tareas realizadas en <b>" + Object.keys(racksMej).length + "</b> de ellos.</p>"
+    + "<table style='width:100%;border-collapse:collapse;margin:10px 0'><tr>"
+    + box(reports.length, "RELEVAMIENTOS") + box(st.BIEN, "RACKS EN BUEN ESTADO", "#1E8E5A") + box(st.REGULAR + st.MAL, "REQUIEREN ATENCIÓN", "#C6362E") + box(totalMej, "MEJORAS Y TAREAS", "#E85D04")
+    + "</tr></table>"
+    + "<h3>📊 Estado de los racks</h3><table style='border-collapse:collapse;width:100%'>" + mapRows({ "Buen estado": st.BIEN, "Requiere atención": st.REGULAR, "Necesita reparación": st.MAL }) + "</table>"
+    + "<h3>⛓️ Racks por tipo de red</h3><table style='border-collapse:collapse;width:100%'>" + mapRows(red) + "</table>"
+    + "<h3>🛠️ Mejoras y/o tareas realizadas</h3>";
+  var names = Object.keys(racksMej);
+  if (!names.length) h += "<p>No se registraron mejoras en el período.</p>";
+  names.forEach(function (n) {
+    h += "<div style='border:1px solid #ccc;border-radius:4px;padding:6px 10px;margin-bottom:6px'><b>⛓️ " + escH(n) + "</b><br><span style='font-size:12px'>" + racksMej[n].map(function (x) { return "✔ " + escH(x); }).join(" &nbsp; ") + "</span></div>";
+  });
+  h += "<h3>🔧 Racks revisados por técnico</h3><table style='border-collapse:collapse;width:100%'>" + mapRows(tecnico) + "</table>";
+
+  h += "<h3>🗓️ Jornadas de servicio</h3><p>Días de servicio (lunes, miércoles y viernes) del período: <b>" + (sd.prog + sd.hol) + "</b>"
+    + (sd.hol ? " (" + sd.hol + " feriado/s, sin servicio)" : "") + ". Días trabajados: <b>" + sd.trab + "</b>. Meta mensual de referencia: " + SERVICE_TARGET + " días.</p>";
+  if (sd.allRecovered) h += "<div style='background:#DDF3E7;border:1px solid #1E8E5A;padding:8px 10px;border-radius:4px'>✅ <b>Los días acordados se ejecutaron todos sin inconvenientes.</b> Las jornadas que no pudieron realizarse en su fecha original fueron recuperadas.</div>";
+  sd.nwInRange.forEach(function (d) {
+    var e = sd.noWork[d] || {}, rb = sd.recovered[d];
+    h += "<p style='margin:4px 0'><b>" + dmy(d) + "</b> — Jornada no realizada: " + escH(e.motivo || "") + (e.tecnico ? " (Técnico: " + escH(e.tecnico) + ")" : "") + (rb ? ". <b>Recuperada el " + dmy(rb) + ".</b>" : ". Pendiente de recuperar.") + "</p>";
+  });
+  h += "<hr><p style='font-size:11px;color:#666'>Informe generado automáticamente por la app de Relevamiento de Racks · " + APP_URL + " · " + Utilities.formatDate(new Date(), TZ, "d/M/yyyy, HH:mm") + "<br>Ante cualquier duda, contactar al equipo técnico de PNC IT / Support QSS. Para ver las fotos de evidencia y los gráficos completos, ingresar a la app.</p></div>";
+  return h;
+}
+
+function sendInformeGeneral(from, to) {
+  var reports = fetchAllReports().filter(function (r) { var f = r.control && r.control.fecha; return f && f >= from && f <= to; });
+  var cfg = fetchAppConfig();
+  var html = buildInformeHtml(from, to, reports, cfg);
+  var filename = "Informe_General_" + from + "_a_" + to + ".pdf";
+  var pdf = Utilities.newBlob(html, "text/html", "informe.html").getAs("application/pdf").setName(filename);
+  var subject = "Informe General de Mantenimiento — " + dmy(from) + " al " + dmy(to);
+  MailApp.sendEmail(INFORME_TO, subject, "Se adjunta el informe general (ver versión HTML).", {
+    htmlBody: html, cc: INFORME_CC, attachments: [pdf], name: "Relevamiento de Racks · PNC IT / Support QSS"
+  });
+  // Copia del PDF en Drive (carpeta de informes ejecutivos)
+  try {
+    var main = DriveApp.getFolderById(FOLDER_ID);
+    getOrCreateSubfolder(main, "Informes Ejecutivos").createFile(pdf.copyBlob());
+  } catch (e) {}
+}
