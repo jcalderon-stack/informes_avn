@@ -466,16 +466,20 @@ function fsFetch(url) {
   return JSON.parse(res.getContentText());
 }
 
-function fetchAllReports() {
-  var base = "https://firestore.googleapis.com/v1/projects/" + FIREBASE_PROJECT_ID + "/databases/(default)/documents/reports";
-  var fields = ["control", "exterior", "interior", "termico", "electrica", "networking", "mejoras", "responsable", "observaciones"];
-  var mask = fields.map(function (f) { return "mask.fieldPaths=" + f; }).join("&");
-  var out = [], token = "";
-  do {
-    var data = fsFetch(base + "?pageSize=300&" + mask + (token ? "&pageToken=" + encodeURIComponent(token) : ""));
-    (data.documents || []).forEach(function (doc) { out.push(fsFields(doc.fields || {})); });
-    token = data.nextPageToken || "";
-  } while (token);
+function fetchReportsInRange(from, to) {
+  var url = "https://firestore.googleapis.com/v1/projects/" + FIREBASE_PROJECT_ID + "/databases/(default)/documents:runQuery";
+  var body = { structuredQuery: {
+    from: [{ collectionId: "reports" }],
+    where: { compositeFilter: { op: "AND", filters: [
+      { fieldFilter: { field: { fieldPath: "control.fecha" }, op: "GREATER_THAN_OR_EQUAL", value: { stringValue: from } } },
+      { fieldFilter: { field: { fieldPath: "control.fecha" }, op: "LESS_THAN_OR_EQUAL", value: { stringValue: to } } }
+    ] } },
+    select: { fields: ["control", "exterior", "interior", "termico", "electrica", "networking", "mejoras", "responsable", "observaciones", "createdAt", "fotosAntes", "fotosDespues"].map(function (f) { return { fieldPath: f }; }) }
+  } };
+  var res = UrlFetchApp.fetch(url, { method: "post", contentType: "application/json", payload: JSON.stringify(body), muteHttpExceptions: true });
+  if (res.getResponseCode() !== 200) throw new Error("Firestore " + res.getResponseCode() + ": " + res.getContentText().slice(0, 300));
+  var out = [];
+  JSON.parse(res.getContentText()).forEach(function (row) { if (row.document) out.push(fsFields(row.document.fields || {})); });
   return out;
 }
 
@@ -545,67 +549,114 @@ function serviceDaysSummary(from, to, reports, cfg) {
   var nwInRange = Object.keys(noWork).filter(function (d) { return d >= from && d <= to; }).sort();
   var rcInRange = Object.keys(rec).filter(function (d) { return d >= from && d <= to; }).sort();
   return { prog: prog, hol: hol, trab: trab, sinReg: sinReg, nwInRange: nwInRange, rcInRange: rcInRange, noWork: noWork, rec: rec, recovered: recovered,
-           allRecovered: nwInRange.length > 0 && nwInRange.every(function (d) { return recovered[d]; }) };
+           allRecoveredOrNone: nwInRange.every(function (d) { return recovered[d]; }) };
 }
 
 /* ---- Armado y envío ---- */
+function realPhotos(arr) { return (arr || []).filter(function (u) { return typeof u === "string" && /^https?:/.test(u); }); }
+
 function buildInformeHtml(from, to, reports, cfg) {
-  var statuses = reports.map(rackStatus);
-  var st = { BIEN: 0, REGULAR: 0, MAL: 0 }; statuses.forEach(function (s) { st[s]++; });
-  var tecnico = countMap(reports, function (r) { return (r.responsable && r.responsable.nombre) || "Sin técnico asignado"; });
-  var red = countMap(reports, function (r) { return (r.networking && r.networking.fibra) || "Sin red asignada"; });
-  var totalMej = 0, racksMej = {};
-  reports.forEach(function (r) {
-    var l = mejorasOf(r); totalMej += l.length;
-    if (l.length) {
-      var n = r.control.nombreRack || "Rack sin nombre";
-      racksMej[n] = racksMej[n] || [];
-      l.forEach(function (x) { if (racksMej[n].indexOf(x) === -1) racksMej[n].push(x); });
+  var xt = cfg.extraTasks || {};
+  // Agrupar por rack (el último relevamiento define cómo quedó)
+  var byRack = {};
+  reports.forEach(function (r) { var n = r.control.nombreRack || "Rack sin nombre"; (byRack[n] = byRack[n] || []).push(r); });
+  var rackNames = Object.keys(byRack);
+  var culminados = 0, varias = [], totalMej = 0, racksMej = {}, evid = [];
+  var st = { BIEN: 0, REGULAR: 0, MAL: 0 };
+  rackNames.forEach(function (n) {
+    var list = byRack[n].slice().sort(function (a, b) { return String(b.control.fecha).localeCompare(String(a.control.fecha)) || ((b.createdAt || 0) - (a.createdAt || 0)); });
+    var latest = list[0], estado = rackStatus(latest), mej = 0, items = [];
+    list.forEach(function (r) { var l = mejorasOf(r); mej += l.length; l.forEach(function (x) { if (items.indexOf(x) === -1) items.push(x); }); });
+    totalMej += mej;
+    st[estado]++;
+    if (mej > 0) racksMej[n] = items;
+    if (mej > 0 && estado === "BIEN") culminados++;
+    if (list.length >= 2) varias.push({ rack: n, visitas: list.length, mejoras: mej, estado: estado, culminado: mej > 0 && estado === "BIEN" });
+    // Evidencia antes/después (primer relevamiento con foto "después")
+    for (var i = 0; i < list.length; i++) {
+      var d = realPhotos(list[i].fotosDespues);
+      if (d.length) { var a = realPhotos(list[i].fotosAntes); evid.push({ rack: n, antes: a[0] || "", despues: d[0], score: mej * 3 + (a.length ? 2 : 0) }); break; }
     }
   });
+  evid.sort(function (x, y) { return y.score - x.score; });
+  evid = evid.slice(0, 6);
+  varias.sort(function (a, b) { return b.visitas - a.visitas; });
+  var tecnico = countMap(reports, function (r) { return (r.responsable && r.responsable.nombre) || "Sin técnico asignado"; });
+  var red = countMap(reports, function (r) { return (r.networking && r.networking.fibra) || "Sin red asignada"; });
   var sd = serviceDaysSummary(from, to, reports, cfg);
-  var racksUnicos = Object.keys(countMap(reports, function (r) { return r.control.nombreRack || "?"; })).length;
+  var nMej = Object.keys(racksMej).length;
 
   var box = function (n, l, c) { return "<td style='width:25%;text-align:center;border:1px solid #bbb;padding:10px'><div style='font-size:26px;font-weight:bold;color:" + (c || "#000") + "'>" + n + "</div><div style='font-size:10px;color:#666'>" + l + "</div></td>"; };
   var h = "<div style='font-family:Arial,Helvetica,sans-serif;color:#111;max-width:760px'>"
-    + "<h2 style='margin:0'>📋 Informe General de Mantenimiento</h2>"
+    + "<h2 style='margin:0'>📋 Informe Ejecutivo de Mantenimiento</h2>"
     + "<div style='color:#666;margin-bottom:12px'>Período: " + dmy(from) + " al " + dmy(to) + " · PNC IT / Support QSS · AVN</div>"
-    + "<p style='text-align:justify'>Durante el período se atendieron <b>" + racksUnicos + "</b> racks de comunicaciones mediante <b>" + reports.length + "</b> relevamientos técnicos, con <b>" + totalMej + "</b> mejoras y tareas realizadas en <b>" + Object.keys(racksMej).length + "</b> de ellos.</p>"
+    + "<p style='text-align:justify'>Durante el período se atendieron <b>" + rackNames.length + "</b> racks de comunicaciones en <b>" + reports.length + "</b> relevamientos técnicos, con <b>" + totalMej + "</b> mejoras y tareas realizadas en <b>" + nMej + "</b> de ellos"
+    + (culminados ? ", de los cuales <b>" + culminados + "</b> quedaron culminados y en estado satisfactorio" : "")
+    + (varias.length ? ". Además, <b>" + varias.length + "</b> racks fueron intervenidos más de una vez para asegurar su correcta puesta a punto" : "") + ".</p>"
     + "<table style='width:100%;border-collapse:collapse;margin:10px 0'><tr>"
-    + box(reports.length, "RELEVAMIENTOS") + box(st.BIEN, "RACKS EN BUEN ESTADO", "#1E8E5A") + box(st.REGULAR + st.MAL, "REQUIEREN ATENCIÓN", "#C6362E") + box(totalMej, "MEJORAS Y TAREAS", "#E85D04")
+    + box(rackNames.length, "RACKS ATENDIDOS") + box(culminados, "RACKS CULMINADOS", "#1E8E5A") + box(varias.length, "INTERVENIDOS VARIAS VECES", "#E85D04") + box(totalMej, "MEJORAS Y TAREAS")
     + "</tr></table>"
-    + "<h3>📊 Estado de los racks</h3><table style='border-collapse:collapse;width:100%'>" + mapRows({ "Buen estado": st.BIEN, "Requiere atención": st.REGULAR, "Necesita reparación": st.MAL }) + "</table>"
+    + "<h3>📊 Estado final de los racks</h3><table style='border-collapse:collapse;width:100%'>" + mapRows({ "En buen estado": st.BIEN, "Requiere atención": st.REGULAR, "Necesita reparación": st.MAL }) + "</table>"
     + "<h3>⛓️ Racks por tipo de red</h3><table style='border-collapse:collapse;width:100%'>" + mapRows(red) + "</table>"
-    + "<h3>🛠️ Mejoras y/o tareas realizadas</h3>";
-  var names = Object.keys(racksMej);
-  if (!names.length) h += "<p>No se registraron mejoras en el período.</p>";
-  names.forEach(function (n) {
-    h += "<div style='border:1px solid #ccc;border-radius:4px;padding:6px 10px;margin-bottom:6px'><b>⛓️ " + escH(n) + "</b><br><span style='font-size:12px'>" + racksMej[n].map(function (x) { return "✔ " + escH(x); }).join(" &nbsp; ") + "</span></div>";
+    + "<h3>🛠️ Mejoras y/o tareas realizadas — el antes y el después</h3>";
+  if (!evid.length) h += "<p>Las fotos de evidencia están disponibles en la app.</p>";
+  evid.forEach(function (e) {
+    h += "<div style='border:1px solid #ccc;border-radius:4px;padding:8px;margin-bottom:8px'><b>⛓️ " + escH(e.rack) + "</b><br><span style='font-size:12px'>" + (racksMej[e.rack] || []).map(function (x) { return "✔ " + escH(x); }).join(" &nbsp; ") + "</span>"
+      + "<table style='width:100%;margin-top:6px'><tr>"
+      + (e.antes ? "<td style='width:50%;text-align:center'><img src='" + e.antes + "' style='width:98%;max-height:180px'><div style='font-size:10px;color:#777'>ANTES</div></td>" : "")
+      + "<td style='text-align:center'><img src='" + e.despues + "' style='width:98%;max-height:180px'><div style='font-size:10px;color:#1E8E5A;font-weight:bold'>ASÍ QUEDÓ</div></td></tr></table></div>";
   });
-  h += "<h3>🔧 Racks revisados por técnico</h3><table style='border-collapse:collapse;width:100%'>" + mapRows(tecnico) + "</table>";
+  var otros = Object.keys(racksMej).filter(function (n) { return !evid.some(function (e) { return e.rack === n; }); });
+  if (otros.length) {
+    h += "<p style='font-weight:bold;margin-bottom:4px'>Otras mejoras realizadas</p>";
+    otros.forEach(function (n) { h += "<div style='font-size:12px;margin-bottom:3px'><b>" + escH(n) + "</b> — " + racksMej[n].map(escH).join(", ") + "</div>"; });
+  }
+  if (varias.length) {
+    h += "<h3>🔁 Racks intervenidos más de una vez</h3><p>💪 El equipo volvió sobre <b>" + varias.length + "</b> racks para completar y verificar las mejoras hasta dejarlos en condiciones.</p>"
+      + "<table style='border-collapse:collapse;width:100%'><tr style='background:#111;color:#fff'><td style='padding:4px 8px'>RACK</td><td style='padding:4px 8px'>VISITAS</td><td style='padding:4px 8px'>MEJORAS</td><td style='padding:4px 8px'>ASÍ QUEDÓ</td></tr>"
+      + varias.map(function (x) {
+        return "<tr><td style='padding:4px 8px;border-bottom:1px solid #ddd'>" + escH(x.rack) + "</td><td style='padding:4px 8px;border-bottom:1px solid #ddd;text-align:center'>" + x.visitas + "</td><td style='padding:4px 8px;border-bottom:1px solid #ddd;text-align:center'>" + x.mejoras + "</td><td style='padding:4px 8px;border-bottom:1px solid #ddd;font-weight:bold'>" + (x.culminado ? "Culminado ✔" : (x.estado === "BIEN" ? "En buen estado" : (x.estado === "REGULAR" ? "Requiere atención" : "Necesita reparación"))) + "</td></tr>";
+      }).join("") + "</table>";
+  }
 
-  h += "<h3>🗓️ Jornadas de servicio</h3><p>Días de servicio (lunes, miércoles y viernes) del período: <b>" + (sd.prog + sd.hol) + "</b>"
-    + (sd.hol ? " (" + sd.hol + " feriado/s, sin servicio)" : "") + ". Días trabajados: <b>" + sd.trab + "</b>. Meta mensual de referencia: " + SERVICE_TARGET + " días.</p>";
-  if (sd.allRecovered) h += "<div style='background:#DDF3E7;border:1px solid #1E8E5A;padding:8px 10px;border-radius:4px'>✅ <b>Los días acordados se ejecutaron todos sin inconvenientes.</b> Las jornadas que no pudieron realizarse en su fecha original fueron recuperadas.</div>";
+  // Días de servicio
+  var nwAny = sd.nwInRange.length > 0;
+  h += "<h3>🗓️ Días de servicio trabajados</h3><p>Días de servicio acordados (lunes, miércoles y viernes): <b>" + (sd.prog + sd.hol) + "</b>"
+    + (sd.hol ? " · feriados sin servicio: <b>" + sd.hol + "</b>" : "") + " · días trabajados: <b>" + sd.trab + "</b>.</p>";
+  if (sd.sinReg === 0 && sd.allRecoveredOrNone) {
+    h += "<div style='background:#DDF3E7;border:1px solid #1E8E5A;padding:8px 10px;border-radius:4px'>✅ <b>Se trabajaron todos los días acordados" + (nwAny ? ", sin inconvenientes en la ejecución del servicio" : " sin inconvenientes") + ".</b> "
+      + (sd.hol ? "Los feriados no se trabajan, según lo acordado. " : "") + (nwAny ? "Las jornadas que no pudieron realizarse en su fecha original fueron recuperadas." : "") + "</div>";
+  } else {
+    h += "<div style='background:#FFF3D6;border:1px solid #B9790B;padding:8px 10px;border-radius:4px'>📅 Se trabajaron <b>" + sd.trab + "</b> de los <b>" + sd.prog + "</b> días de servicio hábiles del período. El detalle se muestra a continuación.</div>";
+  }
   sd.nwInRange.forEach(function (d) {
     var e = sd.noWork[d] || {}, rb = sd.recovered[d];
     h += "<p style='margin:4px 0'><b>" + dmy(d) + "</b> — Jornada no realizada: " + escH(e.motivo || "") + (e.tecnico ? " (Técnico: " + escH(e.tecnico) + ")" : "") + (rb ? ". <b>Recuperada el " + dmy(rb) + ".</b>" : ". Pendiente de recuperar.") + "</p>";
   });
-  h += "<hr><p style='font-size:11px;color:#666'>Informe generado automáticamente por la app de Relevamiento de Racks · " + APP_URL + " · " + Utilities.formatDate(new Date(), TZ, "d/M/yyyy, HH:mm") + "<br>Ante cualquier duda, contactar al equipo técnico de PNC IT / Support QSS. Para ver las fotos de evidencia y los gráficos completos, ingresar a la app.</p></div>";
+  sd.rcInRange.forEach(function (d) {
+    var e = sd.rec[d] || {};
+    h += "<p style='margin:4px 0'><b>" + dmy(d) + "</b> — Jornada recuperada" + (e.recupera ? " (corresponde al " + dmy(e.recupera) + ")" : "") + (e.nota ? ": " + escH(e.nota) : "") + "</p>";
+  });
+  var xtList = Object.keys(xt).filter(function (d) { return d >= from && d <= to; }).sort();
+  if (xtList.length) {
+    h += "<h3>➕ Tareas adicionales realizadas</h3><p>Además de los relevamientos, el equipo dedicó <b>" + xtList.length + "</b> " + (xtList.length === 1 ? "día" : "días") + " del período a tareas adicionales del servicio.</p>";
+    xtList.forEach(function (d) { h += "<p style='margin:3px 0'><b>" + dmy(d) + "</b> — " + escH(xt[d]) + "</p>"; });
+  }
+  h += "<h3>🔧 Racks revisados por técnico</h3><table style='border-collapse:collapse;width:100%'>" + mapRows(tecnico) + "</table>";
+  h += "<hr><p style='font-size:11px;color:#666'>Informe generado automáticamente por la app de Relevamiento de Racks · " + APP_URL + " · " + Utilities.formatDate(new Date(), TZ, "d/M/yyyy, HH:mm") + "<br>Ante cualquier duda, contactar al equipo técnico de PNC IT / Support QSS.</p></div>";
   return h;
 }
 
 function sendInformeGeneral(from, to) {
-  var reports = fetchAllReports().filter(function (r) { var f = r.control && r.control.fecha; return f && f >= from && f <= to; });
+  var reports = fetchReportsInRange(from, to);
   var cfg = fetchAppConfig();
   var html = buildInformeHtml(from, to, reports, cfg);
-  var filename = "Informe_General_" + from + "_a_" + to + ".pdf";
+  var filename = "Informe_Ejecutivo_" + from + "_a_" + to + ".pdf";
   var pdf = Utilities.newBlob(html, "text/html", "informe.html").getAs("application/pdf").setName(filename);
-  var subject = "Informe General de Mantenimiento — " + dmy(from) + " al " + dmy(to);
-  MailApp.sendEmail(INFORME_TO, subject, "Se adjunta el informe general (ver versión HTML).", {
+  var subject = "Informe Ejecutivo de Mantenimiento — " + dmy(from) + " al " + dmy(to);
+  MailApp.sendEmail(INFORME_TO, subject, "Se adjunta el informe ejecutivo (ver versión HTML).", {
     htmlBody: html, cc: INFORME_CC, attachments: [pdf], name: "Relevamiento de Racks · PNC IT / Support QSS"
   });
-  // Copia del PDF en Drive (carpeta de informes ejecutivos)
   try {
     var main = DriveApp.getFolderById(FOLDER_ID);
     getOrCreateSubfolder(main, "Informes Ejecutivos").createFile(pdf.copyBlob());

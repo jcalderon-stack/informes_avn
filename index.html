@@ -3145,6 +3145,32 @@
     return h;
   }
 
+  // Resumen de días de servicio de un período (espejo del calendario).
+  function serviceSummaryRange(fromStr, toStr, reports){
+    var worked = {}; reports.forEach(function(r){ if(r.control && r.control.horasServicio !== "No" && r.control.fecha) worked[r.control.fecha] = 1; });
+    var today = localTodayStr();
+    var prog = 0, hol = 0, trab = 0, faltantes = 0, pend = 0, tareas = 0, recup = 0, nwList = [];
+    var cur = new Date(parseInt(fromStr.slice(0,4),10), parseInt(fromStr.slice(5,7),10)-1, parseInt(fromStr.slice(8),10));
+    var end = new Date(parseInt(toStr.slice(0,4),10), parseInt(toStr.slice(5,7),10)-1, parseInt(toStr.slice(8),10));
+    while(cur <= end){
+      var ds = cur.getFullYear()+"-"+pad2(cur.getMonth()+1)+"-"+pad2(cur.getDate()), wd = cur.getDay();
+      var isSvc = SERVICE_WEEKDAYS.indexOf(wd) !== -1, isHol = !!holidayName(ds);
+      if(isHol){ if(isSvc) hol++; }
+      else if(recoveries[ds]){ trab++; recup++; }
+      else if(isSvc){
+        prog++;
+        if(worked[ds]) trab++;
+        else if(extraTasks[ds]){ trab++; tareas++; }
+        else if(noWork[ds]) nwList.push(ds);
+        else if(ds < today) faltantes++;
+        else pend++;
+      }
+      cur.setDate(cur.getDate()+1);
+    }
+    var allNwRecovered = nwList.every(function(d){ return Object.keys(recoveries).some(function(k){ return recoveries[k].recupera === d; }); });
+    return { prog:prog, hol:hol, trab:trab, faltantes:faltantes, pend:pend, tareas:tareas, recup:recup, nwList:nwList, allNwRecovered:allNwRecovered };
+  }
+
   function buildExecutiveBody(fromStr, toStr, reports, opts){
     opts = opts || {};
     execCurrentFrom = fromStr;
@@ -3193,16 +3219,17 @@
 
     html += '<div class="exec-intro">'
       + 'Este informe presenta los resultados del servicio de mantenimiento de la infraestructura de racks de comunicaciones del barrio '+periodoTexto+', a cargo de PNC IT y Support QSS bajo la supervisión de la Asociación Vecinal Nordelta (AVN). '
-      + 'Se atendieron <b>'+reports.length+'</b> '+(reports.length===1?"gabinete de telecomunicaciones":"gabinetes de telecomunicaciones")+', con <b>'+totalMejorasN+'</b> mejoras y tareas ejecutadas en <b>'+mejoradosN+'</b> de ellos'
+      + 'Se atendieron <b>'+gest.atendidos+'</b> '+(gest.atendidos===1?"gabinete de telecomunicaciones":"gabinetes de telecomunicaciones")+' en <b>'+reports.length+'</b> relevamientos, con <b>'+totalMejorasN+'</b> mejoras y tareas ejecutadas en <b>'+mejoradosN+'</b> de ellos'
       + (gest.culminados ? ', de los cuales <b>'+gest.culminados+'</b> quedaron culminados y en estado satisfactorio' : '')
-      + '. A continuación se muestra el estado de los racks, su distribución por tipo de red, las mejoras realizadas con evidencia fotográfica de cómo quedaron y el trabajo del equipo técnico.'
+      + (gest.reincidentes ? '. Además, <b>'+gest.reincidentes+'</b> racks fueron intervenidos más de una vez para asegurar su correcta puesta a punto' : '')
+      + '. A continuación se muestra el estado de los racks, su distribución por tipo de red, el antes y el después en fotos, los días de servicio trabajados y todas las tareas realizadas por el equipo técnico.'
     + '</div>';
 
     html += '<div class="exec-stats-grid">'
-      + '<div class="exec-stat-card"><div class="exec-stat-num">'+reports.length+'</div><div class="exec-stat-label">RACKS REVISADOS</div></div>'
-      + '<div class="exec-stat-card"><div class="exec-stat-num" style="color:var(--ok);">'+sinNovedad+'</div><div class="exec-stat-label">SIN NOVEDAD</div></div>'
-      + '<div class="exec-stat-card"><div class="exec-stat-num" style="color:var(--accent);">'+totalMejorasN+'</div><div class="exec-stat-label">MEJORAS Y TAREAS REALIZADAS</div></div>'
-      + '<div class="exec-stat-card"><div class="exec-stat-num">'+totalFotos+'</div><div class="exec-stat-label">FOTOS REGISTRADAS</div></div>'
+      + '<div class="exec-stat-card"><div class="exec-stat-num">'+gest.atendidos+'</div><div class="exec-stat-label">RACKS ATENDIDOS</div></div>'
+      + '<div class="exec-stat-card"><div class="exec-stat-num" style="color:var(--ok);">'+gest.culminados+'</div><div class="exec-stat-label">RACKS CULMINADOS</div></div>'
+      + '<div class="exec-stat-card"><div class="exec-stat-num" style="color:var(--accent);">'+gest.reincidentes+'</div><div class="exec-stat-label">INTERVENIDOS VARIAS VECES</div></div>'
+      + '<div class="exec-stat-card"><div class="exec-stat-num">'+totalMejorasN+'</div><div class="exec-stat-label">MEJORAS Y TAREAS REALIZADAS</div></div>'
     + '</div>';
 
     html += '<div class="exec-section-title">📊 Resumen del estado de los racks</div>';
@@ -3228,7 +3255,7 @@
       + '</div>'
     + '</div>';
 
-    html += '<div class="exec-section-title">🛠️ Mejoras y/o Tareas Realizadas</div>';
+    html += '<div class="exec-section-title">🛠️ Mejoras y/o Tareas Realizadas — el antes y el después</div>';
     if(repeatedRacks.length){
       var repeatedText = repeatedRacks.map(function(rr){
         return '<b>'+esc(rr.rack)+'</b> ('+rr.count+' visitas)';
@@ -3238,6 +3265,35 @@
         + 'lo que refleja un proceso de mejora continua y control de las tareas realizadas.</div>';
     }
     html += renderMejorasConFotos(reports);
+
+    // Racks intervenidos más de una vez y cómo quedaron
+    var repetidos = gest.rows.filter(function(x){ return x.visitas >= 2; }).sort(function(a,b){ return b.visitas - a.visitas; });
+    if(repetidos.length){
+      html += '<div class="exec-section-title">🔁 Racks intervenidos más de una vez</div>';
+      html += '<div class="exec-highlight">💪 El equipo volvió sobre <b>'+repetidos.length+'</b> '+(repetidos.length===1?'rack':'racks')+' para completar y verificar las mejoras hasta dejarlos en condiciones.</div>';
+      html += '<table class="rtable"><tr><th class="hd">RACK</th><th class="hd" style="width:14%">VISITAS</th><th class="hd" style="width:16%">MEJORAS</th><th class="hd" style="width:26%">ASÍ QUEDÓ</th></tr>'
+        + repetidos.map(function(x){
+            return '<tr><td>'+esc(x.rack)+'</td><td style="text-align:center;">'+x.visitas+'</td><td style="text-align:center;">'+x.mejoras+'</td><td style="text-align:center;font-weight:700;">'+(x.culminado?'Culminado ✔':esc(ESTADO_PLAIN[x.estado]||x.estado))+'</td></tr>';
+          }).join("") + '</table>';
+    }
+
+    // Días de servicio trabajados
+    if(fromStr && toStr){
+      var sv = serviceSummaryRange(fromStr, toStr, reports);
+      html += '<div class="exec-section-title">🗓️ Días de servicio trabajados</div>';
+      html += '<div class="exec-stats-grid">'
+        + statCardHtml(sv.prog + sv.hol, "DÍAS DE SERVICIO (L/Mi/V)")
+        + statCardHtml(sv.trab, "DÍAS TRABAJADOS", "#1E8E5A")
+        + statCardHtml(sv.hol, "FERIADOS (SIN SERVICIO)", "#6B4FB3")
+        + statCardHtml(sv.recup + sv.tareas, "RECUPERADOS / ADICIONALES", "var(--accent)")
+      + '</div>';
+      if(sv.faltantes === 0 && sv.allNwRecovered){
+        html += '<div class="exec-highlight">✅ <b>Se trabajaron todos los días acordados'+(sv.nwList.length || Object.keys(noWork).some(function(d){ return d>=fromStr && d<=toStr; }) ? ', sin inconvenientes en la ejecución del servicio' : ' sin inconvenientes')+'.</b> '
+          + (sv.hol ? 'Los feriados no se trabajan, según lo acordado. ' : '') + 'El servicio se presta los lunes, miércoles y viernes.</div>';
+      } else {
+        html += '<div class="exec-highlight">📅 Se trabajaron <b>'+sv.trab+'</b> de los <b>'+sv.prog+'</b> días de servicio hábiles del período'+(sv.pend ? ' (<b>'+sv.pend+'</b> aún por delante)' : '')+'. El detalle de cada jornada se muestra a continuación.</div>';
+      }
+    }
 
     var xtDates = Object.keys(extraTasks).filter(function(d){ return (!fromStr || d >= fromStr) && (!toStr || d <= toStr); }).sort();
     if(xtDates.length){
@@ -3252,6 +3308,13 @@
     var rcDates = Object.keys(recoveries).filter(function(d){ return (!fromStr || d >= fromStr) && (!toStr || d <= toStr); }).sort();
     if(nwDates.length || rcDates.length){
       html += '<div class="exec-section-title">🗓️ Transparencia de la jornada de servicio</div>';
+      var todasRecuperadas = nwDates.length > 0 && nwDates.every(function(d){
+        return Object.keys(recoveries).some(function(k){ return recoveries[k].recupera === d; });
+      });
+      var svChk = (fromStr && toStr) ? serviceSummaryRange(fromStr, toStr, reports) : { faltantes:0 };
+      if(todasRecuperadas && svChk.faltantes === 0){
+        html += '<div class="exec-highlight">✅ <b>Los días acordados se ejecutaron todos sin inconvenientes.</b> Las jornadas que no pudieron realizarse en su fecha original fueron recuperadas, cumpliendo el total de días de servicio comprometidos.</div>';
+      }
       nwDates.forEach(function(d){
         var e = noWork[d], rb = null;
         Object.keys(recoveries).forEach(function(k){ if(recoveries[k].recupera === d) rb = k; });
