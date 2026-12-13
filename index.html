@@ -3368,6 +3368,11 @@
     if(!dbAvailable()) return Promise.resolve(null);
     return CONFIG_DOC().set({ customHolidays: customHolidays }, { merge: true }).catch(function(e){ console.error(e); toast("No se pudo guardar el día festivo"); return null; });
   }
+  var extraTasks = {}; // días en que se realizó otra tarea adicional {fecha: descripción}
+  function persistExtraTasks(){
+    if(!dbAvailable()) return Promise.resolve(null);
+    return CONFIG_DOC().set({ extraTasks: extraTasks }, { merge: true }).catch(function(e){ console.error(e); toast("No se pudo guardar la tarea adicional"); return null; });
+  }
   var SERVICE_WEEKDAYS = [1, 3, 5]; // lunes, miércoles, viernes
   var SERVICE_TARGET_DAYS = 12;
   var MESES_ES = ["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
@@ -3864,6 +3869,46 @@
     return h + '</div>';
   }
 
+  function buildExtraTaskPanel(fromStr){
+    var ym = fromStr.slice(0,7);
+    var list = Object.keys(extraTasks).filter(function(d){ return d.slice(0,7) === ym; }).sort();
+    var h = '<div class="exec-setup-box" style="margin-top:18px;text-align:left;max-width:none;">'
+      + '<h1 style="font-size:16px;">➕ Tarea adicional del día (solo administrador)</h1>'
+      + '<div class="sub">Indicá si un día se utilizó para realizar otra tarea adicional. El día queda marcado en el calendario con su descripción y no se cuenta como "sin trabajo registrado".</div>'
+      + '<div class="field-row">'
+        + '<div class="field"><label style="font-size:12.5px;font-weight:600;color:var(--muted);display:block;margin-bottom:5px;">Fecha</label><input type="date" id="xt-date" value="'+fromStr+'" min="'+fromStr+'"></div>'
+        + '<div class="field"><label style="font-size:12.5px;font-weight:600;color:var(--muted);display:block;margin-bottom:5px;">Descripción de la tarea</label><input type="text" id="xt-name" placeholder="Ej: Reemplazo de switch en Garita Sur"></div>'
+      + '</div>'
+      + '<button class="btn btn-accent btn-sm" id="xt-add">+ Marcar tarea adicional</button>';
+    if(list.length){
+      h += '<div style="margin-top:12px;">' + list.map(function(d){
+        return '<div class="exec-list-item" style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><span><b>'+esc(d.slice(8)+"/"+d.slice(5,7)+"/"+d.slice(0,4))+'</b> — '+esc(extraTasks[d])+'</span><button class="btn btn-outline btn-sm" data-xt-del="'+d+'">Quitar</button></div>';
+      }).join("") + '</div>';
+    } else {
+      h += '<div class="exec-empty-note" style="margin-top:10px;">No hay tareas adicionales marcadas este mes.</div>';
+    }
+    return h + '</div>';
+  }
+
+  function bindExtraTaskPanel(fromStr, toStr, reports){
+    function refresh(){ renderComparativoReport("calendario", fromStr, toStr, reports); }
+    $("#xt-add").onclick = function(){
+      var d = $("#xt-date").value, n = ($("#xt-name").value || "").trim();
+      if(!d){ toast("Elegí la fecha"); return; }
+      if(!n){ toast("Escribí la descripción de la tarea"); return; }
+      extraTasks[d] = n;
+      persistExtraTasks().then(function(){ toast("Tarea adicional guardada ✓"); });
+      if(d.slice(0,7) === fromStr.slice(0,7)) refresh(); else toast("Se guardó, pero cae en otro mes");
+    };
+    $all("[data-xt-del]").forEach(function(b){
+      b.onclick = function(){
+        delete extraTasks[b.dataset.xtDel];
+        persistExtraTasks().then(function(){ toast("Tarea adicional quitada"); });
+        refresh();
+      };
+    });
+  }
+
   function bindHolidayAdminPanel(fromStr, toStr, reports){
     function refresh(){ renderComparativoReport("calendario", fromStr, toStr, reports); }
     $("#hol-add").onclick = function(){
@@ -3895,7 +3940,7 @@
       else { (byDate[f] = byDate[f] || []).push(r); }
     });
 
-    var days = [], prog = 0, feriadosEnProg = 0, trabajados = 0, faltantes = 0, pendientes = 0, proyectoSvc = 0;
+    var days = [], prog = 0, feriadosEnProg = 0, trabajados = 0, faltantes = 0, pendientes = 0, proyectoSvc = 0, tareaSvc = 0;
     for(var d=1; d<=daysInMonth; d++){
       var ds = y+"-"+pad2(m)+"-"+pad2(d);
       var wd = new Date(y, m-1, d).getDay();
@@ -3910,19 +3955,20 @@
         prog++;
         if(n){ st = "trabajado"; trabajados++; }
         else if((projByDate[ds]||[]).length){ st = "proyecto"; proyectoSvc++; }
+        else if(extraTasks[ds]){ st = "adicional"; tareaSvc++; }
         else if(ds < today){ st = "faltante"; faltantes++; }
         else { st = "pendiente"; pendientes++; }
       } else {
-        st = (projByDate[ds]||[]).length ? "proyecto" : "libre";
+        st = (projByDate[ds]||[]).length ? "proyecto" : (extraTasks[ds] ? "adicional" : "libre");
       }
-      days.push({ ds:ds, d:d, wd:wd, st:st, hol:hol, n:n, isSvc:isSvc, proj:(projByDate[ds]||[]) });
+      days.push({ ds:ds, d:d, wd:wd, st:st, hol:hol, n:n, isSvc:isSvc, proj:(projByDate[ds]||[]), xt:(extraTasks[ds]||"") });
     }
     var programados = prog + feriadosEnProg; // lunes/miércoles/viernes del mes
     var meta = SERVICE_TARGET_DAYS;
     var alcanzable = prog;
     var pct = Math.round(Math.min(trabajados / meta, 1) * 100);
-    var COL = { trabajado:["#DDF3E7","#1E8E5A"], faltante:["#FBE0DE","#C6362E"], pendiente:["#FFF3D6","#B9790B"], feriado:["#E6E0F5","#6B4FB3"], proyecto:["#D9F2F2","#0E7C7C"], extra:["#DCEBFA","#2B6CB0"], libre:["#fff","#999"] };
-    var LBL = { trabajado:"Trabajado", faltante:"Sin trabajo registrado", pendiente:"Pendiente", feriado:"Feriado", proyecto:"Proyecto", extra:"Trabajo fuera de L/Mi/V", libre:"" };
+    var COL = { trabajado:["#DDF3E7","#1E8E5A"], faltante:["#FBE0DE","#C6362E"], pendiente:["#FFF3D6","#B9790B"], feriado:["#E6E0F5","#6B4FB3"], proyecto:["#D9F2F2","#0E7C7C"], adicional:["#FBE4F1","#B83280"], extra:["#DCEBFA","#2B6CB0"], libre:["#fff","#999"] };
+    var LBL = { trabajado:"Trabajado", faltante:"Sin trabajo registrado", pendiente:"Pendiente", feriado:"Feriado", proyecto:"Proyecto", adicional:"Tarea adicional", extra:"Trabajo fuera de L/Mi/V", libre:"" };
 
     var h = '<div class="exec-stats-grid">'
       + statCardHtml(programados, "DÍAS L/Mi/V DEL MES")
@@ -3937,6 +3983,7 @@
     if(alcanzable < meta) txt += ' Por los feriados, este mes solo hay <b>'+alcanzable+'</b> días hábiles posibles, por lo que la meta de '+meta+' no es alcanzable.';
     if(faltantes) txt += ' Hay <b>'+faltantes+'</b> día(s) de servicio ya vencidos sin relevamientos cargados.';
     if(pendientes) txt += ' Quedan <b>'+pendientes+'</b> día(s) de servicio pendientes.';
+    if(tareaSvc) txt += ' En <b>'+tareaSvc+'</b> día(s) de servicio se realizó otra tarea adicional (etiqueta "Tarea adicional"), por lo que no figuran como días sin trabajo registrado.';
     var projTotal = 0; Object.keys(projByDate).forEach(function(k){ projTotal += projByDate[k].length; });
     if(projTotal) txt += ' Además, <b>'+projTotal+'</b> relevamiento(s) se realizaron por proyecto, sin utilizar las horas del servicio (etiqueta "Proyecto" en el calendario); no se computan como días trabajados del servicio' + (proyectoSvc ? ' ni como días sin trabajo registrado (<b>'+proyectoSvc+'</b> día(s) de servicio dedicados a proyectos).' : '.');
     h += mgmtIntro(txt);
@@ -3960,14 +4007,16 @@
           : (c.st==="faltante" ? '<div style="font-size:10px;">✘ sin datos</div>'
           : (c.st==="pendiente" ? '<div style="font-size:10px;">⏳ pendiente</div>'
           : (c.st==="proyecto" ? '<div style="font-size:10px;font-weight:700;">🧩 Proyecto</div>'
-          : ""))));
+          : (c.st==="adicional" ? '<div style="font-size:10px;font-weight:700;">➕ Tarea adicional</div>'
+          : "")))));
+        if(c.xt && c.st!=="adicional") sub += '<div style="font-size:9.5px;color:#B83280;font-weight:700;">➕ Tarea adicional</div>';
         if(c.proj.length && c.st!=="proyecto") sub += '<div style="font-size:9.5px;color:#0E7C7C;font-weight:700;">🧩 Proyecto</div>';
         h += '<td style="background:'+col[0]+';border:1px solid #ccc;vertical-align:top;height:58px;padding:3px;text-align:center;"><div style="font-weight:700;color:'+col[1]+';">'+c.d+(c.isSvc && c.st!=="feriado"?' ●':'')+'</div>'+sub+'</td>';
       }
       h += '</tr>';
     }
     h += '</table>';
-    h += '<div style="font-size:11px;color:#666;margin:6px 0 4px;">● día de servicio (L/Mi/V) · <span style="color:#1E8E5A;">verde</span>: trabajado · <span style="color:#C6362E;">rojo</span>: sin trabajo registrado · <span style="color:#B9790B;">amarillo</span>: pendiente · <span style="color:#6B4FB3;">violeta</span>: feriado / no laborable · <span style="color:#0E7C7C;">turquesa</span>: Proyecto (no usa horas del servicio)</div>';
+    h += '<div style="font-size:11px;color:#666;margin:6px 0 4px;">● día de servicio (L/Mi/V) · <span style="color:#1E8E5A;">verde</span>: trabajado · <span style="color:#C6362E;">rojo</span>: sin trabajo registrado · <span style="color:#B9790B;">amarillo</span>: pendiente · <span style="color:#6B4FB3;">violeta</span>: feriado / no laborable · <span style="color:#0E7C7C;">turquesa</span>: Proyecto (no usa horas del servicio) · <span style="color:#B83280;">rosa</span>: tarea adicional</div>';
 
     // Gráfico
     var pie = {};
@@ -3975,17 +4024,19 @@
     if(faltantes) pie["Sin trabajo registrado"] = faltantes;
     if(pendientes) pie["Pendientes"] = pendientes;
     if(proyectoSvc) pie["Proyectos"] = proyectoSvc;
+    if(tareaSvc) pie["Tarea adicional"] = tareaSvc;
     if(feriadosEnProg) pie["Feriados"] = feriadosEnProg;
-    h += '<div class="exec-section-title">📊 Cumplimiento de los días de servicio</div>' + renderPieChart(pie, { "Trabajados":"#1E8E5A", "Sin trabajo registrado":"#C6362E", "Pendientes":"#B9790B", "Proyectos":"#0E7C7C", "Feriados":"#6B4FB3" }, "No hay días de servicio en este mes.");
+    h += '<div class="exec-section-title">📊 Cumplimiento de los días de servicio</div>' + renderPieChart(pie, { "Trabajados":"#1E8E5A", "Sin trabajo registrado":"#C6362E", "Pendientes":"#B9790B", "Proyectos":"#0E7C7C", "Tarea adicional":"#B83280", "Feriados":"#6B4FB3" }, "No hay días de servicio en este mes.");
 
     // Detalle
     h += '<div class="exec-section-title">📋 Detalle de días de servicio</div>';
-    var rows = days.filter(function(x){ return x.isSvc || x.hol || x.proj.length; });
+    var rows = days.filter(function(x){ return x.isSvc || x.hol || x.proj.length || x.xt; });
     var DN = ["Domingo","Lunes","Martes","Miércoles","Jueves","Viernes","Sábado"];
     h += '<table class="rtable"><tr><th class="hd" style="width:22%">FECHA</th><th class="hd" style="width:22%">SITUACIÓN</th><th class="hd" style="width:14%">RACKS</th><th class="hd">OBSERVACIÓN</th></tr>'
       + rows.map(function(x){
           var projTxt = x.proj.length ? '<b>Proyecto:</b> ' + x.proj.map(function(r){ return esc(r.control.nombreRack||"Rack") + ' — asociado a ' + esc(r.control.proyecto || "proyecto sin nombre"); }).join('; ') : '';
-          var obs = (x.hol ? esc(x.hol) + ' — no se trabaja' : '') + (x.hol && projTxt ? '<br>' : '') + projTxt;
+          var xtTxt = x.xt ? '<b>Tarea adicional:</b> ' + esc(x.xt) : '';
+          var obs = [(x.hol ? esc(x.hol) + ' — no se trabaja' : ''), projTxt, xtTxt].filter(Boolean).join('<br>');
           return '<tr><td>'+DN[x.wd]+' '+pad2(x.d)+'/'+pad2(m)+'</td><td style="font-weight:700;color:'+COL[x.st][1]+';">'+LBL[x.st]+'</td><td style="text-align:center;">'+(x.n||"—")+'</td><td style="font-size:11.5px;">'+obs+'</td></tr>';
         }).join("") + '</table>';
     return h;
@@ -4227,9 +4278,9 @@
     + '</div>'
     + '<div id="comparativo-sheet-wrap">' + html + '</div>';
 
-    if(key === "calendario" && authRole === "admin") wrap += buildHolidayAdminPanel(fromStr);
+    if(key === "calendario" && authRole === "admin") wrap += buildHolidayAdminPanel(fromStr) + buildExtraTaskPanel(fromStr);
     $("#view-comparativos-scroll").innerHTML = wrap;
-    if(key === "calendario" && authRole === "admin") bindHolidayAdminPanel(fromStr, toStr, reports);
+    if(key === "calendario" && authRole === "admin") { bindHolidayAdminPanel(fromStr, toStr, reports); bindExtraTaskPanel(fromStr, toStr, reports); }
     $("#btn-comp-back").onclick = renderComparativosMenu;
     $("#btn-comp-home2").onclick = goHome;
     $("#btn-comp-print").onclick = function(){ window.print(); };
@@ -4680,6 +4731,7 @@
       googleClientId = cfg.googleClientId || GOOGLE_CLIENT_ID_DEFAULT || "";
       trackingSheetUrl = cfg.trackingSheetUrl || "";
       customHolidays = (cfg.customHolidays && typeof cfg.customHolidays === "object") ? cfg.customHolidays : {};
+      extraTasks = (cfg.extraTasks && typeof cfg.extraTasks === "object") ? cfg.extraTasks : {};
     }).catch(function(e){
       console.error("No se pudo cargar la configuración desde Firestore", e);
       allowedEmails = []; adminPasscode = ""; googleClientId = GOOGLE_CLIENT_ID_DEFAULT || ""; trackingSheetUrl = "";
